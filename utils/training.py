@@ -6,10 +6,60 @@ import os
 from .config import CFG
 import pandas as pd
 
+def debug_gradients(model, step_num, print_every=10):
+    """
+    Prints gradient statistics.
+    Call this AFTER loss.backward() and BEFORE optimizer.step().
+    """
+    if step_num % print_every != 0:
+        return
 
+    print(f"\n[Step {step_num}] Gradient Statistics (Scaled by Amp if used):")
+    print(f"{'Layer Name':<50} | {'Status':<10} | {'Mean':<10} | {'Std':<10} | {'Max':<10} | {'L2 Norm':<10}")
+    print("-" * 115)
+    
+    total_norm = 0.0
+    has_nan = False
+    
+    # Filter to show only key layers to avoid console spam
+    # We usually want to see the Input (Stem), Middle, and Output (Head)
+    interesting_layers = ["stem", "patch_embed", "blocks.0.", "blocks.11.", "head", "fc", "classifier"]
+    
+    for name, p in model.named_parameters():
+        if p.grad is None:
+            continue
+            
+        # Calculate layer stats
+        grad = p.grad.detach()
+        param_norm = grad.norm(2).item()
+        total_norm += param_norm ** 2
+        
+        # Check for corruption
+        if torch.isnan(grad).any():
+            status = "!! NaN !!"
+            has_nan = True
+        elif torch.isinf(grad).any():
+            status = "!! Inf !!"
+            has_nan = True
+        elif param_norm == 0:
+            status = "ZERO"
+        else:
+            status = "OK"
+
+        # Only print if it matches our interesting layers OR if it's corrupted
+        if any(x in name for x in interesting_layers) or has_nan:
+            print(f"{name:<50} | {status:<10} | {grad.mean():.2e} | {grad.std():.2e} | {grad.abs().max():.2e} | {param_norm:.2e}")
+
+    total_norm = total_norm ** 0.5
+    print("-" * 115)
+    print(f"Global Gradient Norm: {total_norm:.2e}")
+    
+    if has_nan:
+        print("⚠️  WARNING: NaNs detected in gradients! reducing LR or checking data recommended.")
 
 def calculate_weighted_r2(
         model,
+        forward_func,
         dataloader,
         device,
         ):
@@ -72,16 +122,13 @@ def calculate_weighted_r2(
     with torch.no_grad():
         for batch in dataloader:
 
-            left_imgs = batch['left_image'].to(device)
-            right_imgs = batch['right_image'].to(device)
 
-            # extract the three ground-truth label columns (Total, GDM, Green)
             true_total = batch['labels'][:, 0].cpu().numpy()
             true_gdm = batch['labels'][:, 1].cpu().numpy()
             true_green = batch['labels'][:, 2].cpu().numpy()
 
-            # model predicts three outputs: Total, GDM, Green
-            pred_total, pred_gdm, pred_green = model(left_imgs, right_imgs)
+
+            pred_total, pred_gdm, pred_green = forward_func(model , batch , device)
 
 
             pred_total = pred_total.squeeze().cpu().numpy()
@@ -146,22 +193,27 @@ def calculate_weighted_r2(
     val_mse = float(np.mean(mse_list))
     return float(final_score), val_mse , r2_scores
 
+
+
+
+
 def train_one_epoch(
         model,
+        forward_func,
         dataloader,
         optimizer,
         criterion,
+        # scheduler,
         device,
-        scaler,
+        scaler,                # kept in signature for compatibility, ignored here
         accumulation_steps,
         epoch,
         total_epochs
         ):
 
     model.train()
-    total_loss = 0
+    total_loss = 0.0
     optimizer.zero_grad()
-
 
     all_preds_dict = {target: [] for target in CFG.ALL_TARGETS}
     all_true_dict = {target: [] for target in CFG.ALL_TARGETS}
@@ -169,37 +221,30 @@ def train_one_epoch(
     total_batches = len(dataloader)
 
     for i, batch in enumerate(dataloader):
-        # move inputs and labels to device
-        left_imgs = batch['left_image'].to(device)
-        right_imgs = batch['right_image'].to(device)
+
         true_labels = batch['labels'].to(device)
 
-        # split true labels into the three targets the model predicts
         true_total = true_labels[:, 0].unsqueeze(-1)
         true_gdm = true_labels[:, 1].unsqueeze(-1)
         true_green = true_labels[:, 2].unsqueeze(-1)
 
-        # forward pass under automatic mixed precision
-        with torch.amp.autocast("cuda", enabled=(device.type == 'cuda')):
-            
-            pred_total, pred_gdm, pred_green = model(left_imgs, right_imgs)
+        pred_total, pred_gdm, pred_green = forward_func(model , batch , device)
 
-            # compute the three per-target losses and combine
-            loss_total = criterion(pred_total, true_total)
-            loss_gdm = criterion(pred_gdm, true_gdm)
-            loss_green = criterion(pred_green, true_green)
-            loss = loss_total + loss_gdm + loss_green
+        loss_total = criterion(pred_total, true_total)
+        loss_gdm = criterion(pred_gdm, true_gdm)
+        loss_green = criterion(pred_green, true_green)
+        loss = loss_total + loss_gdm + loss_green
 
-            # scale loss for gradient accumulation
-            loss_for_backward = loss / accumulation_steps
 
-        # backward pass with GradScaler for mixed precision
-        scaler.scale(loss_for_backward).backward()
+        loss_for_backward = loss / accumulation_steps
 
-        # update cumulative raw loss for reporting (un-normalized by accumulation)
+
+        loss_for_backward.backward()
+
+
         total_loss += loss.item()
 
-        # extract numpy arrays for predictions and true labels (for running metrics)
+
         pred_total_np = pred_total.squeeze().detach().cpu().numpy()
         pred_gdm_np = pred_gdm.squeeze().detach().cpu().numpy()
         pred_green_np = pred_green.squeeze().detach().cpu().numpy()
@@ -208,7 +253,7 @@ def train_one_epoch(
         true_gdm_np = true_gdm.squeeze().detach().cpu().numpy()
         true_green_np = true_green.squeeze().detach().cpu().numpy()
 
-        # derive remaining two components on the training-side (same formulas as validation)
+
         true_clover = true_gdm_np - true_green_np
         pred_clover = pred_gdm_np - pred_green_np
 
@@ -218,7 +263,7 @@ def train_one_epoch(
         pred_clover = np.maximum(0, pred_clover)
         pred_dead = np.maximum(0, pred_dead)
 
-        # append this batch's results to the epoch accumulators
+
         batch_preds = {
             "Dry_Total_g": pred_total_np,
             "GDM_g": pred_gdm_np,
@@ -237,10 +282,15 @@ def train_one_epoch(
             all_preds_dict[target].extend(np.atleast_1d(batch_preds[target]).ravel())
             all_true_dict[target].extend(np.atleast_1d(batch_true[target]).ravel())
 
+        # optional debug hook (keeps your original placement)
+        # debug_gradients(model, step_num=i, print_every=10)
+
         # optimizer step when accumulation boundary reached (or at final batch)
         if (i + 1) % accumulation_steps == 0 or (i + 1) == total_batches:
-            scaler.step(optimizer)
-            scaler.update()
+            # gradient clipping (recommended) - uncomment if you want it
+            # torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
+
+            optimizer.step()
             optimizer.zero_grad()
 
         # compute running train metrics across processed batches (overridden each batch)
@@ -274,12 +324,12 @@ def train_one_epoch(
         per_target_r2[target] = target_r2
         final_r2_acc += target_r2 * CFG.R2_WEIGHTS[target]
 
-
     train_mse = float(np.mean(final_mse_list))
     train_r2 = float(final_r2_acc)
 
     # return average loss (per mini-batch), and epoch-level train metrics
     return total_loss / len(dataloader), train_mse, train_r2 , per_target_r2
+
 
 from sklearn.metrics import r2_score
 import numpy as np
@@ -350,7 +400,7 @@ def run_kfold_training(
     df2["fold"] = folds_series
 
 
-
+    forward_func = training_config["forward_func"]
 
 
     for fold in range(start_fold , n_splits):
@@ -389,7 +439,7 @@ def run_kfold_training(
             train_ds,
             batch_size=batch_size,
             shuffle=True,
-            num_workers=num_workers,
+            # num_workers=num_workers,
             # pin_memory=True,
             # prefetch_factor=4
             )
@@ -397,7 +447,7 @@ def run_kfold_training(
             val_ds,
             batch_size=batch_size,
             shuffle=False,
-            num_workers=max(0, num_workers//2)
+            # num_workers=max(0, num_workers//2)
             )
 
 
@@ -431,15 +481,14 @@ def run_kfold_training(
 
 
 
-
         for epoch in range(start_epoch , n_epochs):
             train_loss, train_mse, train_weighted_r2, train_r2s = train_one_epoch(
-                model, train_loader, optimizer, criterion, device, scaler, accumulation_steps,
+                model, forward_func , train_loader, optimizer, criterion, device, scaler, accumulation_steps,
                 epoch,n_epochs
             )
 
            
-            val_weighted_r2, val_mse, val_r2s = calculate_weighted_r2(model, val_loader, device)
+            val_weighted_r2, val_mse, val_r2s = calculate_weighted_r2(model,forward_func , val_loader, device)
             for t in CFG.ALL_TARGETS:
                 global_writer.add_scalar(f"fold_{fold}/train/r2/{t}", train_r2s.get(t, np.nan), epoch + 1)
                 global_writer.add_scalar(f"fold_{fold}/val/r2/{t}", val_r2s.get(t, np.nan), epoch + 1)

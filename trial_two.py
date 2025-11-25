@@ -54,7 +54,7 @@ df = pd.DataFrame(dict_)
 
 
 
-
+from PIL import Image
 
 class BiomassDataset(Dataset):
     """
@@ -104,8 +104,10 @@ class BiomassDataset(Dataset):
         # 4. Apply augmentations to *both* halves
 
         if self.transforms:
-            img_left = self.transforms(image=img_left)['image']
-            img_right = self.transforms(image=img_right)['image']
+            # img_left = self.transforms(Image.fromarray(img_left))
+            # img_right = self.transforms(Image.fromarray(img_right))
+            img_left = self.transforms(image=img_left)["image"]
+            img_right = self.transforms(image=img_right)["image"]
         return {
             "left_image": img_left,
             "right_image": img_right,
@@ -190,7 +192,7 @@ def get_transforms(img_size):
     """
     # For training
     train_transforms = A.Compose([
-        A.Resize(img_size, img_size),
+        A.Resize(img_size, img_size , cv2.INTER_CUBIC),
         A.HorizontalFlip(p=0.5),
         A.VerticalFlip(p=0.5),
         #These are the global mean and standard deviation of the ImageNet dataset, after scaling pixels to [0, 1].
@@ -199,54 +201,96 @@ def get_transforms(img_size):
     ])
 
     val_transforms = A.Compose([
-        A.Resize(img_size, img_size),
+        A.Resize(img_size, img_size , cv2.INTER_CUBIC),
         #These are the global mean and standard deviation of the ImageNet dataset, after scaling pixels to [0, 1].
         A.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
         ToTensorV2()
     ])
-    
     return train_transforms, val_transforms
+
+
+
+from timm.data import resolve_data_config, create_transform
+
 # define model_constructor: function that returns a model instance
 def model_constructor(constructor_params):
     if constructor_params is None:
         constructor_params = {}
-    return BiomassModel(
-        **constructor_params
-        )
+    model = BiomassModel(
+            **constructor_params
+            )
+    backbone = model.backbone
+    def freeze(module):
+        for p in module.parameters():
+            p.requires_grad = False
+    freeze(backbone.patch_embed)
 
+    for block in backbone.blocks[0:24]:
+        freeze(block)
+
+    return model
+# convnext_tiny
+#eva02_base_patch14_448.mim_in22k_ft_in1k
 
 model_kwargs = dict(constructor_params = dict(
-    model_name = "eva02_base_patch14_448.mim_in22k_ft_in1k",
-    dropout_rate = 0.2,
+    model_name = "eva02_large_patch14_448.mim_in22k_ft_in1k",
+    dropout_rate = 0.6,
     create_model_params = dict(
             pretrained=True,
             num_classes=0,
-            global_pool='avg'
+            global_pool='avg',
+            # img_size = 798
             )
 )
 )
 
+
+    
+
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
+import torch.nn.functional as F
+def Loss():
+    def log_mse_loss(pred, target, eps=1e-6, reduction='mean'):
+        pred_log = torch.log(torch.clamp(pred, min=eps))
+        target_log = torch.log(torch.clamp(target, min=eps))
+        return F.mse_loss(pred_log, target_log, reduction=reduction)
+    return log_mse_loss
+
+
+def forward_func(model , inputs , device):
+        left_imgs = inputs['left_image'].to(device)
+        right_imgs = inputs['right_image'].to(device)
+
+        pred_total, pred_gdm, pred_green = model(left_imgs, right_imgs)
+        return pred_total, pred_gdm, pred_green
+
+
+
 training_config = {
-    "batch_size": 4,
-    "accumulation_steps":6,                    
-    "n_epochs": 2,                        
+    "batch_size": 1,
+    "accumulation_steps":6*2*2,                    
+    "n_epochs": 60,                        
     "optimizer": torch.optim.AdamW,       
     "optimizer_config": {
         "lr": 1e-4,                        
-        "weight_decay": 1e-2,              
+        "weight_decay": 1e-3,              
     },
     "criterion": nn.MSELoss,              
-    "accumulation_steps": 4,               
+    # "accumulation_steps": 4,               
     "scheduler": None,                     
     "scheduler_config": {},                
     "seed": 42,                            
     "scaler": GradScaler,
     "scaler_config":{
         "enabled":(device.type == "cuda")
-        }                       
+        }
+        ,
+    "forward_func":forward_func                    
 }
+# df = df.sample(60)
+# print(df)
+
 
 out= run_kfold_training(    
         model_constructor=model_constructor,
@@ -267,11 +311,12 @@ out= run_kfold_training(
 
 
         ds_kwargs={}, 
-        n_splits=4,
-        output_dir = "runs/EVA02",
+        n_splits=5,
+        output_dir = "runs/EVA02_Large",
         device= device,
         save_every= 5,
         num_workers = 0,
         seed = 42,
         continue_=False
         )
+

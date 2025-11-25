@@ -54,7 +54,7 @@ df = pd.DataFrame(dict_)
 
 
 
-
+from PIL import Image
 
 class BiomassDataset(Dataset):
     """
@@ -104,8 +104,10 @@ class BiomassDataset(Dataset):
         # 4. Apply augmentations to *both* halves
 
         if self.transforms:
-            img_left = self.transforms(image=img_left)['image']
-            img_right = self.transforms(image=img_right)['image']
+            # img_left = self.transforms(Image.fromarray(img_left))
+            # img_right = self.transforms(Image.fromarray(img_right))
+            img_left = self.transforms(image=img_left)["image"]
+            img_right = self.transforms(image=img_right)["image"]
         return {
             "left_image": img_left,
             "right_image": img_right,
@@ -117,26 +119,46 @@ class BiomassModel(nn.Module):
     A "Two-Stream" model. It processes the left and right images separately,
     combines their features, and then predicts the 3 main targets.
     """
-    def __init__(self, model_name, pretrained, n_targets):
+    def __init__(
+            self,
+            model_name,
+            create_model_params = None,
+            dropout_rate = 0.2,
+            ):
+        if create_model_params is None:
+            create_model_params = dict(
+            pretrained=False,
+            num_classes=0,
+            global_pool='avg'
+            )
+
         super().__init__()
         
-        # 1. Create the backbone
         self.backbone = timm.create_model(
-            model_name, 
-            pretrained=pretrained,
-            num_classes=0,       # Remove the classifier
-            global_pool='avg',
+            model_name,
+            **create_model_params
+        )
+
+        n_features = self.backbone.num_features
+        
+
+        self.meta_mlp = None
+        n_fused = n_features * 2
+
+                
+        # Three prediction heads: Total, GDM, Green
+        self.head_total = self._create_head(n_fused, dropout_rate)
+        self.head_gdm = self._create_head(n_fused, dropout_rate)
+        self.head_green = self._create_head(n_fused, dropout_rate)
+    
+    def _create_head(self, in_features: int, dropout: float) -> nn.Sequential:
+        return nn.Sequential(
+            nn.Linear(in_features, in_features // 2),
+            nn.ReLU(inplace=True),
+            nn.Dropout(dropout),
+            nn.Linear(in_features // 2, 1)
         )
         
-        # 2. Get feature dimension
-        # We multiply by 2 because we will concatenate left and right features
-        in_features = self.backbone.num_features * 2
-        
-        # 3. Create three separate "heads," one for each target
-        # This often works better than one head for all targets
-        self.head_total = nn.Linear(in_features, 1)
-        self.head_gdm = nn.Linear(in_features, 1)
-        self.head_green = nn.Linear(in_features, 1)
 
     def forward(self, left_image, right_image):
         # 1. Get features for left image
@@ -158,7 +180,10 @@ class BiomassModel(nn.Module):
 
 
 
-
+# model = timm.create_model('eva02_base_patch14_448.mim_in22k_ft_in1k', pretrained=True)
+# data_config = timm.data.resolve_model_data_config(model)
+# train_tfm = timm.data.create_transform(**data_config, is_training=True)
+# val_tfm   = timm.data.create_transform(**data_config, is_training=False)
 
 
 def get_transforms(img_size):
@@ -167,27 +192,108 @@ def get_transforms(img_size):
     """
     # For training
     train_transforms = A.Compose([
-        A.Resize(img_size, img_size),
+        A.Resize(img_size, img_size , interpolation=cv2.INTER_CUBIC),
         A.HorizontalFlip(p=0.5),
         A.VerticalFlip(p=0.5),
-        #These are the global mean and standard deviation of the ImageNet dataset, after scaling pixels to [0, 1].
-        A.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+        A.Normalize(mean=[0.48145466, 0.4578275, 0.40821073], std=[0.26862954, 0.26130258, 0.27577711]),
         ToTensorV2()
     ])
 
     val_transforms = A.Compose([
-        A.Resize(img_size, img_size),
+        A.Resize(img_size, img_size , interpolation=cv2.INTER_CUBIC),
         #These are the global mean and standard deviation of the ImageNet dataset, after scaling pixels to [0, 1].
-        A.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+        A.Normalize(mean=[0.26862954, 0.26130258, 0.27577711], std=[0.26862954, 0.26130258, 0.27577711]),
         ToTensorV2()
     ])
-    
     return train_transforms, val_transforms
+
+
+
+from timm.data import resolve_data_config, create_transform
+
 # define model_constructor: function that returns a model instance
-def model_constructor(model_name="convnext_tiny", pretrained=True, n_targets=3):
-    return BiomassModel(model_name=model_name, pretrained=pretrained, n_targets=n_targets)
+def model_constructor(constructor_params=None):
+    model = BiomassModel(**(constructor_params or {})) 
+    backbone = model.backbone
+    def freeze(module):
+        for p in module.parameters():
+            p.requires_grad = False
+
+    # freeze(backbone.patch_embed)
+    # freeze(backbone.layers[0])
+    # freeze(backbone.layers[1])
+
+    # for block in backbone.layers[2].blocks[0:15]:
+    #     freeze(block)
+    # freeze(backbone.layers[2])
+    # freeze(backbone.layers[3])
+
+    print(f"Total parameters: {sum(p.numel() for p in model.parameters()):,} | Trainable: {sum(p.numel() for p in model.parameters() if p.requires_grad):,}")
+
+    return model
+# convnext_tiny
+#eva02_base_patch14_448.mim_in22k_ft_in1k
+
+model_kwargs = dict(constructor_params = dict(
+    model_name = "swinv2_base_window12to24_192to384_22kft1k",
+    dropout_rate = 0.6,
+    create_model_params = dict(
+            pretrained=True,
+            num_classes=0,
+            global_pool='avg',
+            # img_size = 798
+            )
+)
+)
+
+
+
+# def get_transforms(img_size):
+#     """
+#     Auto-generates the exact transforms required by the model using timm's internal config.
+    
+#     IMPORTANT: These are PyTorch/Torchvision transforms. 
+#     They expect PIL Images as input, NOT Numpy arrays (unlike Albumentations).
+#     """
+    
+#     # 1. Load model config (pretrained=False avoids downloading weights, we just need metadata)
+
+
+    
+#     model = timm.create_model( "swinv2_base_window12to24_192to384_22kft1k", pretrained=False)
+    
+#     # 2. Resolve the data configuration (Mean, Std, Interpolation, Resolution)
+#     # This automatically pulls the OpenAI CLIP stats for EVA-02
+#     config = resolve_data_config(model.default_cfg, model=model)
+
+#     if img_size:
+#         config['input_size'] = (3, img_size, img_size)
+
+
+#     train_transforms = create_transform(**config, is_training=True)
+    
+#     val_transforms = create_transform(**config, is_training=False)
+    
+#     return train_transforms, val_transforms
+    
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+import torch.nn.functional as F
+def Loss():
+    def log_mse_loss(pred, target, eps=1e-6, reduction='mean'):
+        pred_log = torch.log(torch.clamp(pred, min=eps))
+        target_log = torch.log(torch.clamp(target, min=eps))
+        return F.mse_loss(pred_log, target_log, reduction=reduction)
+    return log_mse_loss
+
+
+def forward_func(model , inputs , device):
+        left_imgs = inputs['left_image'].to(device)
+        right_imgs = inputs['right_image'].to(device)
+
+        pred_total, pred_gdm, pred_green = model(left_imgs, right_imgs)
+        return pred_total, pred_gdm, pred_green
 
 training_config = {
     "batch_size": 4,
@@ -196,18 +302,22 @@ training_config = {
     "optimizer": torch.optim.AdamW,       
     "optimizer_config": {
         "lr": 1e-4,                        
-        "weight_decay": 1e-2,              
+        "weight_decay": 1e-3,              
     },
-    "criterion": nn.MSELoss,              
-    "accumulation_steps": 4,               
+    "criterion": Loss,              
+    # "accumulation_steps": 4,               
     "scheduler": None,                     
     "scheduler_config": {},                
     "seed": 42,                            
     "scaler": GradScaler,
     "scaler_config":{
         "enabled":(device.type == "cuda")
-        }                       
+        },
+    "forward_func":forward_func               
 }
+# df = df.sample(60)
+# print(df)
+
 
 out= run_kfold_training(    
         model_constructor=model_constructor,
@@ -215,11 +325,7 @@ out= run_kfold_training(
         training_config=training_config,
         BiomassDatasetClass=BiomassDataset,
         get_transforms=get_transforms, # callable(img_size) -> (train_tfm, val_tfm)
-        model_kwargs={
-            "model_name": "resnetrs50",
-            "pretrained": True,
-            "n_targets": len(CFG.MODEL_TARGETS)
-            },
+        model_kwargs=model_kwargs,
         kfold_params = {
             "strategy":"stratified",
             "random_state":42,
@@ -227,16 +333,17 @@ out= run_kfold_training(
             "stratify_col":"State",
         },
         transforms_config={
-            "img_size":1000
+            "img_size":384
         },
 
 
         ds_kwargs={}, 
-        n_splits=4,
-        output_dir = "runs/kf_runs_resnet_2",
+        n_splits=5,
+        output_dir = "runs/SwinV2",
         device= device,
         save_every= 5,
         num_workers = 0,
         seed = 42,
         continue_=False
         )
+
