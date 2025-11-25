@@ -10,6 +10,7 @@ class CFG:
 
 
     MODEL_TARGETS = ['Dry_Total_g', 'GDM_g', 'Dry_Green_g']
+    AUX_TARGETS = ["Pre_GSHH_NDVI", "Height_Ave_cm"]  # auxiliary targets
     ALL_TARGETS = ['Dry_Total_g', 'GDM_g', 'Dry_Green_g', 'Dry_Clover_g', 'Dry_Dead_g']
     
     # Weights for the final R2 score

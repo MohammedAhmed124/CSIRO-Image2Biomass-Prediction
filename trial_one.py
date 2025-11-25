@@ -4,7 +4,7 @@ import pandas as pd
 
 import torch
 import torch.nn as nn
-
+import numpy as np
 
 import timm
 import albumentations as A
@@ -82,30 +82,32 @@ class BiomassDataset(Dataset):
         return len(self.df)
 
     def __getitem__(self, idx):
-        # 1. Get image path and labels
-        # img_path = os.path.join(self.image_dir, self.image_paths[idx])
+    # 1. Get image path and labels
         img_path = self.image_paths[idx]
-        labels = torch.tensor(self.labels[idx], dtype=torch.float32)
+        raw_labels = self.labels[idx]
 
-        # 2. Read the image
-        # [cite_start]Images are 2000px wide, 1000px high [cite: 181]
+        # 2. Convert labels safely to float32
+        if isinstance(raw_labels, (list, np.ndarray)):
+            labels_np = np.array(raw_labels, dtype=np.float32).flatten()
+        else:
+            labels_np = np.array([raw_labels], dtype=np.float32)
+        labels = torch.tensor(labels_np, dtype=torch.float32)
+
+        # 3. Read the image
         img = cv2.imread(img_path)
         img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         
-        # 3. **C Split image into left and right halves**
-        # The original image is 2000x1000. We split it at the 1000px midpoint.
+        # 4. Split image into left and right halves
         width = img.shape[1]
         mid_point = width // 2
+        img_left = img[:, :mid_point]
+        img_right = img[:, mid_point:]
 
-        
-        img_left = img[:, :mid_point]  # First half (1000x1000)
-        img_right = img[:, mid_point:] # Second half (1000x1000)
-
-        # 4. Apply augmentations to *both* halves
-
+        # 5. Apply transforms
         if self.transforms:
             img_left = self.transforms(image=img_left)['image']
             img_right = self.transforms(image=img_right)['image']
+
         return {
             "left_image": img_left,
             "right_image": img_right,
